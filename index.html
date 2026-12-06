@@ -1,29 +1,955 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Cool Change Detector</title>
+
+  <!--
+    Cool Change Detector — UI v2 (one screen), works for any location
+    ==================================================================
+    Built from cool-change-ui-spec.md + cool-change-ui-reference.html.
+
+    This folder (site/) is everything the public page needs; the pipeline
+    writes site/data/ and publish_site.py pushes the folder to GitHub Pages.
+
+    Data (no personal location in either file):
+      data/front_state.json   — the change, location-free (build_forecast.py)
+      data/front_history.json — the same at each past snapshot (replay slider)
+    The forecast for the viewer's own place is worked out here, in the
+    browser, by js/forecast_point.js (twin of forecast_point.py).
+
+    Run locally: python serve.py  →  http://localhost:8080
+    Debug: ?state=<file>.json loads data/<file>.json instead of front_state.json.
+  -->
+
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css" />
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&display=swap" rel="stylesheet" />
+
   <style>
-    body {
-      margin: 0;
-      min-height: 100vh;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      background: linear-gradient(160deg, #f97316, #0ea5e9);
-      color: white;
-      text-align: center;
+    /* ---- Colours and type (spec §9) ---- */
+    :root {
+      --bg: #0a1420;  --panel: #111f31;  --inset: #0c1828;  --line: #1e3350;
+      --text: #e8eef6;  --muted: #93a6bd;  --dim: #7f93ab;
+      --wind: #fcd34d;  --wind-dark: #9c7f22;  --wind-map: #fde68a;
+      --blue: #4ea1ff;  --blue-dark: #2f6fd0;  --blue-pale: #9fd0ff;
+      --red: #f06a6a;  --green: #5cc26b;  --purple: #b388ff;
+      --mono: 'JetBrains Mono', ui-monospace, monospace;
+      --sans: Inter, system-ui, -apple-system, sans-serif;
+      --pad: 20px;  --gap: 12px;
     }
-    h1 { font-size: 3rem; margin: 0 0 0.5rem; }
-    p  { font-size: 1.25rem; margin: 0; opacity: 0.9; }
+    @media (max-width: 600px) { :root { --pad: 12px; --gap: 10px; } }
+
+    * { box-sizing: border-box; }
+    html, body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--sans); }
+    .mono { font-family: var(--mono); }
+    .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+    /* ---- Above the fold: a flex column exactly one screen tall (spec §2) ---- */
+    #fold {
+      height: 100vh;               /* fallback */
+      height: 100dvh;              /* excludes Safari's bars */
+      max-width: calc(1200px + 2 * var(--pad));
+      margin: 0 auto;
+      padding: var(--pad);
+      display: flex; flex-direction: column; gap: var(--gap);
+    }
+    .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
+
+    /* ---- Header bar (spec §3) ---- */
+    header {
+      flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 10px 18px;
+    }
+    .hd-left { display: flex; align-items: baseline; gap: 16px; min-width: 0; }
+    .hd-title { font-family: var(--mono); font-size: 13px; letter-spacing: 3px; color: var(--muted); white-space: nowrap; }
+    .hd-sub { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .hd-right { display: flex; align-items: center; gap: 14px; }
+    #temp-now { font-family: var(--mono); font-size: 24px; font-weight: 600; }
+    #chip { font-family: var(--mono); font-size: 11px; letter-spacing: 1.5px; padding: 5px 12px;
+            border-radius: 999px; border: 1px solid var(--muted); color: var(--muted); white-space: nowrap; }
+    .t-short { display: none; }
+    @media (max-width: 600px) {
+      header { padding: 8px 12px; gap: 8px; }
+      .hd-left { flex-direction: column; align-items: flex-start; gap: 1px; }
+      .hd-title { font-size: 11px; letter-spacing: 2px; }
+      .hd-sub { font-size: 11px; }
+      .hd-right { gap: 8px; }
+      #temp-now { font-size: 20px; }
+      #chip { font-size: 10px; letter-spacing: 1px; padding: 4px 8px; }
+      .t-long { display: none; } .t-short { display: inline; }
+    }
+
+    /* ---- Arrival graph (spec §4) ---- */
+    #graph-card { flex: none; display: flex; flex-direction: column; gap: 10px; padding: 14px 18px 8px; }
+    #graph-card[hidden] { display: none; }
+    .g-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 12px; }
+    h2 { margin: 0; font-size: 16px; font-weight: 650; }
+    .legend { display: flex; gap: 12px; font-size: 12px; color: var(--muted); }
+    .legend span.item { display: flex; align-items: center; gap: 5px; }
+    .sw { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+    .plot-wrap { position: relative; }
+    .cols { display: grid; border-bottom: 1px solid var(--muted); }
+    .col { display: flex; align-items: flex-end; gap: 2px; padding: 0 4px; border-left: 1px solid var(--line); }
+    .bar { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; justify-content: flex-end; gap: 3px; }
+    .bar .pct { font-family: var(--mono); font-size: 12px; font-weight: 600; text-align: center; white-space: nowrap; }
+    .bar .fill { display: block; border-radius: 3px 3px 0 0; }
+    .ov { position: absolute; pointer-events: none; }
+    .tag { font-family: var(--mono); font-size: 10px; font-weight: 700; white-space: nowrap; }
+    .axis { position: relative; height: 24px; }
+    .axis .tick { position: absolute; top: 0; height: 6px; border-left: 1px solid var(--muted); }
+    .axis .lab { position: absolute; top: 8px; font-family: var(--mono); font-size: 11px; white-space: nowrap; }
+    @media (max-width: 600px) {
+      #graph-card { padding: 10px 12px 4px; gap: 6px; }
+      h2 { font-size: 14px; }
+      .legend { font-size: 11px; gap: 8px; }
+      .col { padding: 0 2px; gap: 1px; }
+      .bar .pct { font-size: 10px; }
+      .axis { height: 20px; }
+      .axis .lab { font-size: 10px; top: 7px; }
+    }
+
+    /* ---- Map (spec §5): takes all the remaining height ---- */
+    #map-card { flex: 1 1 auto; min-height: calc(260px + var(--strip)); display: flex; flex-direction: column;
+                overflow: hidden; border-radius: 12px; border: 1px solid var(--line); background: var(--panel); }
+    #map-area { flex: 1 1 auto; position: relative; min-height: 260px; }
+    #map { position: absolute; inset: 0; background: #1a2a3e; }
+    /* Time slider strip joined to the bottom of the map (spec §5.1) */
+    :root { --strip: 44px; }
+    @media (max-width: 600px) { :root { --strip: 40px; } }
+    #strip { flex: none; height: var(--strip); display: flex; align-items: center; gap: 10px; padding: 0 12px;
+             border-top: 1px solid var(--line); background: var(--panel); }
+    #live-pill { flex: none; font: 700 10px var(--mono); letter-spacing: 1px; padding: 4px 9px; border-radius: 999px;
+                 border: 1px solid var(--green); color: var(--green); background: transparent; cursor: default; white-space: nowrap; }
+    #live-pill.replay { border-color: var(--muted); color: var(--text); background: var(--inset); cursor: pointer; letter-spacing: 0; font-family: var(--sans); font-weight: 500; font-size: 11px; }
+    #strip .s-lab { flex: none; font-family: var(--mono); font-size: 11px; color: var(--muted); white-space: nowrap; }
+    #strip .s-now { color: var(--text); font-weight: 600; min-width: 64px; text-align: right; }
+    #timeline-slider { flex: 1 1 auto; min-width: 0; accent-color: var(--blue); margin: 0; }
+    @media (max-width: 600px) { #strip { gap: 8px; padding: 0 8px; } #strip .s-now { min-width: 0; } }
+    .map-key {
+      position: absolute; left: 10px; bottom: 10px; z-index: 500;
+      display: flex; flex-wrap: wrap; gap: 6px 12px; max-width: calc(100% - 20px);
+      padding: 6px 10px; border-radius: 8px; background: rgba(10,20,32,0.85);
+      font-size: 11px; color: var(--text); pointer-events: none;
+    }
+    .map-key span.item { display: flex; align-items: center; gap: 5px; }
+    .k-dash { width: 18px; border-top: 2px dashed; }
+    .k-dot { width: 9px; height: 9px; border-radius: 50%; }
+    #loc-btn { position: absolute; top: 10px; right: 10px; z-index: 550; font: 600 11px var(--sans);
+               color: var(--text); background: rgba(10,20,32,0.85); border: 1px solid var(--line);
+               border-radius: 999px; padding: 6px 11px; cursor: pointer; }
+    #loc-btn:hover { border-color: var(--green); }
+    #notice { position: absolute; top: 44px; right: 10px; z-index: 540; display: none; max-width: min(360px, calc(100% - 20px));
+              padding: 7px 10px; border-radius: 8px; background: rgba(10,20,32,0.9); border: 1px solid var(--line);
+              font-size: 11px; line-height: 1.45; color: var(--muted); }
+    @media (max-width: 600px) { #loc-btn { top: 6px; right: 6px; } #notice { top: 38px; right: 6px; left: 6px; max-width: none; } }
+    #map-error { position: absolute; inset: 0; z-index: 600; display: none; align-items: center; justify-content: center;
+                 padding: 24px; text-align: center; background: rgba(10,20,32,0.92); font-size: 13px; color: var(--muted); line-height: 1.6; }
+    #map-error code { font-family: var(--mono); color: var(--text); }
+    .leaflet-container { font-family: var(--sans); }
+    /* Dark map: invert the OSM tiles, rotate hues back, then tone down. */
+    .leaflet-tile-pane { filter: invert(1) hue-rotate(180deg) brightness(0.85) contrast(0.85) saturate(0.4); }
+    .leaflet-control-attribution { background: rgba(10,20,32,0.7) !important; color: var(--dim) !important; font-size: 9px; }
+    .leaflet-control-attribution a { color: var(--muted) !important; }
+    .leaflet-popup-content-wrapper, .leaflet-popup-tip { background: var(--panel); color: var(--text); border: 1px solid var(--line); }
+    .leaflet-popup-content { font-size: 12px; line-height: 1.5; }
+    .leaflet-bar a { background: var(--panel); color: var(--text); border-color: var(--line); }
+    .stn-label { background: none; border: none; box-shadow: none; color: var(--text); font-size: 12px; padding: 0;
+                 text-shadow: 0 0 3px #0a1420, 0 0 3px #0a1420; }
+    .stn-label::before { display: none; }
+    .div-icon { background: none; border: none; }
+    @media (max-width: 600px) {
+      .map-key { font-size: 10px; gap: 4px 9px; padding: 5px 8px; left: 6px; bottom: 6px; }
+      .stn-label { font-size: 11px; }
+    }
+
+    /* ---- Below the fold (spec §6) ---- */
+    #below { max-width: calc(1200px + 2 * var(--pad)); margin: 0 auto; padding: 8px var(--pad) 40px;
+             display: flex; flex-direction: column; gap: var(--gap); }
+    .below-row { display: flex; flex-wrap: wrap; gap: var(--gap); }
+    #path-card { flex: 999 1 560px; min-width: 0; order: 1; display: flex; flex-direction: column; gap: 10px; padding: 20px; }
+    #detail-card { flex: 1 1 300px; min-width: 0; order: 2; display: flex; flex-direction: column; gap: 6px; padding: 20px; }
+    @media (max-width: 600px) {
+      #detail-card { order: 1; padding: 16px; }   /* phone: detail first (spec §2) */
+      #path-card { order: 2; padding: 16px; }
+    }
+    .lead { margin: 0; font-size: 13px; line-height: 1.5; color: var(--muted); }
+    .d-row { display: flex; justify-content: space-between; gap: 12px; padding: 9px 0; border-bottom: 1px solid var(--line); }
+    .d-row .k { font-size: 13px; color: var(--muted); }
+    .d-row .v { font-family: var(--mono); font-size: 13px; font-weight: 600; text-align: right; }
+    .p-grid { display: grid; grid-template-columns: minmax(0,1.3fr) 64px 84px 84px 64px minmax(0,1.6fr); gap: 10px; align-items: center; }
+    .p-head { padding: 0 12px; }
+    .p-head span { font-size: 10px; letter-spacing: 1px; color: var(--muted); }
+    .p-row { padding: 9px 12px; border-bottom: 1px solid var(--line); }
+    .p-row.you { background: var(--inset); border: 1px solid var(--green); border-radius: 8px; }
+    .p-name { font-size: 14px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .p-row.you .p-name { font-weight: 700; }
+    .p-t { font-family: var(--mono); font-size: 12px; }
+    .p-gap { display: flex; align-items: center; gap: 6px; }
+    .p-gap .b { display: block; height: 7px; border-radius: 4px; }
+    .p-gap .n { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+    @media (max-width: 600px) {
+      .p-grid { grid-template-columns: minmax(0,1.2fr) 70px 70px minmax(0,1fr); gap: 8px; }
+      .p-grid .c-away, .p-grid .c-drop { display: none; }
+      .p-row, .p-head { padding-left: 8px; padding-right: 8px; }
+      .p-name { font-size: 13px; }
+    }
+
+    /* ---- Raw station data (debug) ---- */
+    details.card { padding: 14px 18px; }
+    details summary { cursor: pointer; font-size: 13px; color: var(--muted); }
+    .raw-meta { font-family: var(--mono); font-size: 11px; color: var(--dim); margin: 12px 0 8px; line-height: 1.6; }
+    table.raw { width: 100%; border-collapse: collapse; font-size: 12px; }
+    table.raw th { text-align: left; font-weight: 500; font-size: 10px; letter-spacing: 1px; color: var(--muted); padding: 6px 6px; border-bottom: 1px solid var(--line); }
+    table.raw td { padding: 5px 6px; border-bottom: 1px solid var(--line); font-family: var(--mono); }
+    table.raw td:first-child { font-family: var(--sans); }
+    .raw-scroll { overflow-x: auto; }
   </style>
 </head>
+
 <body>
-  <main>
-    <h1>Cool Change Detector</h1>
-    <p>Coming soon</p>
-  </main>
+  <!-- ===================== ABOVE THE FOLD ===================== -->
+  <div id="fold">
+    <header class="card">
+      <div class="hd-left">
+        <span class="hd-title"><span class="t-long">COOL CHANGE DETECTOR</span><span class="t-short">COOL CHANGE</span></span>
+        <span class="hd-sub" id="hd-sub">Loading…</span>
+      </div>
+      <div class="hd-right">
+        <span id="temp-now">—</span>
+        <span id="chip">—</span>
+      </div>
+    </header>
+
+    <section id="graph-card" class="card" hidden aria-labelledby="g-title">
+      <div class="g-head">
+        <h2 id="g-title">Most likely arrival</h2>
+        <div class="legend" id="g-legend"></div>
+      </div>
+      <div>
+        <div class="plot-wrap" id="g-plot"></div>
+        <div class="axis" id="g-axis" aria-hidden="true"></div>
+      </div>
+    </section>
+
+    <section id="map-card" aria-label="Map">
+      <div id="map-area">
+        <div id="map"></div>
+        <div class="map-key" id="map-key"></div>
+        <button type="button" id="loc-btn" title="Forecast for where you are. Or tap the map to choose a place.">Use my location</button>
+        <div id="notice" role="status"></div>
+        <div id="map-error">
+          <div>Could not load the forecast data.<br>
+            Run <code>python run_pipeline.py</code>, then <code>python serve.py</code>.</div>
+        </div>
+      </div>
+      <div id="strip">
+        <button type="button" id="live-pill" aria-label="Live">LIVE</button>
+        <span class="s-lab" id="slider-start">—</span>
+        <input type="range" id="timeline-slider" min="0" max="0" value="0" step="1" aria-label="Replay time" />
+        <span class="s-lab s-now" id="slider-now">—</span>
+      </div>
+    </section>
+  </div>
+
+  <!-- ===================== BELOW THE FOLD ===================== -->
+  <div id="below">
+    <div class="below-row">
+      <section id="path-card" class="card">
+        <h2>The change's path to you</h2>
+        <p class="lead" id="path-lead"></p>
+        <div class="p-grid p-head">
+          <span>STATION</span><span class="c-away">AWAY</span><span>WIND</span><span>COOLER</span><span class="c-drop">DROP</span><span>GAP BETWEEN THEM</span>
+        </div>
+        <div id="path-rows" style="display:flex;flex-direction:column;gap:2px"></div>
+      </section>
+
+      <section id="detail-card" class="card">
+        <h2 style="margin-bottom:4px">Forecast detail</h2>
+        <div id="detail-rows"></div>
+        <p class="lead" id="detail-note" style="margin-top:6px;font-size:12px"></p>
+      </section>
+    </div>
+
+    <details class="card" id="raw">
+      <summary>Show raw station data</summary>
+      <div class="raw-meta" id="raw-meta"></div>
+      <div class="raw-scroll">
+        <table class="raw">
+          <thead><tr><th>STATION</th><th>ZONE</th><th>STATUS</th><th>WIND</th><th>GUST</th><th>TEMP</th><th>ΔT</th><th>SHIFT</th><th>AS AT</th></tr></thead>
+          <tbody id="raw-rows"></tbody>
+        </table>
+      </div>
+    </details>
+  </div>
+
+  <script src="js/forecast_point.js"></script>
+  <script>
+    /* ================================================================
+       CONFIG
+       The page reads the location-free front state published by the
+       pipeline and works out the forecast for the viewer's own location
+       in the browser (js/forecast_point.js — the twin of
+       forecast_point.py). No location ever leaves the browser.
+       ================================================================ */
+    const DATA = (() => {
+      // Debug override: ?state=name.json → data/name.json (filenames only).
+      const q = new URLSearchParams(location.search).get("state");
+      return q && /^[\w.-]+\.json$/.test(q) ? `data/${q}` : "data/front_state.json";
+    })();
+    const HISTORY_FILE = "data/front_history.json";
+    const REFRESH_MS   = 5 * 60 * 1000;      // spec §6.3: refresh every 5 minutes
+    const STALE_MIN    = 30;                 // warn when the data is older than this
+    const DEFAULT_PLACE = { lat: -37.8136, lon: 144.9631, label: "Melbourne CBD", source: "default" };
+    const PLACE_KEY    = "coolchange.place"; // a place the viewer picked on the map (kept in this browser only)
+
+    const C = {
+      wind: "#fcd34d", windDark: "#9c7f22", windMap: "#fde68a",
+      blue: "#4ea1ff", blueDark: "#2f6fd0", bluePale: "#9fd0ff",
+      red: "#f06a6a", green: "#5cc26b", purple: "#b388ff",
+      text: "#e8eef6", muted: "#93a6bd", dim: "#7f93ab", line: "#1e3350", bg: "#0a1420",
+    };
+    const STATE_COLOUR = { cooled: C.blue, wind: C.wind, hot: C.red, sea_breeze: C.purple, inactive: "#5b6b7e" };
+    // Severity keeps the Sprint 9 dot sizing (CLAUDE.md): moderate +25 %, strong/extreme +50 %.
+    const SEVERITY_SCALE = { MINOR: 1, MODERATE: 1.25, STRONG: 1.5, EXTREME: 1.5 };
+
+    /* ================================================================
+       STATE
+       ================================================================ */
+    let fs = null;            // front_state.json (live)
+    let history = [];         // front_history.json: front states at past snapshots
+    let replayIndex = null;   // non-null while the slider is off "live"
+    let place = null;         // { lat, lon, label, source: gps | picked | default }
+    let lastFitKey = null;    // refit the map only when the situation changes
+    let map, layers = {}, stationMarkers = {}, bandRenderer = null;
+    let view = null;          // { fs, res, nowMs } for what is on screen
+
+    const isPhone = () => window.matchMedia("(max-width: 600px)").matches;
+    const curFs = () => (replayIndex !== null && history[replayIndex]) || fs;
+
+    /* ================================================================
+       TIME HELPERS
+       Times are minutes relative to the front state's "now"; display uses
+       that state's UTC offset, so historic replays read in event-local time.
+       ================================================================ */
+    let OFFSET_MIN = 660;
+    function setOffsetFrom(isoStr) {
+      const m = /([+-])(\d\d):(\d\d)$/.exec(isoStr || "");
+      if (m) OFFSET_MIN = (m[1] === "-" ? -1 : 1) * (parseInt(m[2]) * 60 + parseInt(m[3]));
+    }
+    const ms = s => (s ? Date.parse(s) : null);
+    function clock(t, ampm = true) {
+      const d = new Date(t + OFFSET_MIN * 60000);
+      const h = d.getUTCHours(), m = d.getUTCMinutes();
+      const s = `${h % 12 || 12}:${String(m).padStart(2, "0")}`;
+      return ampm ? s + (h < 12 ? "am" : "pm") : s;
+    }
+    const minuteOf = t => new Date(t + OFFSET_MIN * 60000).getUTCMinutes();
+    const at = (min) => (min == null ? null : view.nowMs0 + min * 60000);   // relative minutes → epoch ms
+
+    /* ================================================================
+       COMPUTE what's on screen: the forecast for the chosen place
+       ================================================================ */
+    function compute() {
+      const f = curFs();
+      if (!f || !place) { view = null; return; }
+      const now0 = Date.parse(f.now);
+      // Live: the "now" line moves on with the real clock between data
+      // updates — but only for STALE_MIN minutes. Older data is shown as the
+      // forecast stood when it was made ("As at"), not rolled forward: a
+      // stalled pipeline must not turn into a confident "it's arriving now".
+      // Replay and historic data: frozen at the state's own time.
+      const live = replayIndex === null && f.mode !== "historic";
+      const age = live ? Math.max(0, (Date.now() - now0) / 60000) : 0;
+      const stale = age > STALE_MIN;
+      const elapsed = stale ? 0 : age;
+      const hist = replayIndex === null ? history : history.slice(0, replayIndex);
+      const res = ForecastPoint.forecastFor(f, place.lat, place.lon, hist, elapsed);
+      view = { fs: f, res, nowMs0: now0, nowMs: now0 + elapsed * 60000, elapsed, stale };
+      setOffsetFrom(f.now);
+    }
+
+    /* ================================================================
+       HEADER (spec §3)
+       ================================================================ */
+    function placeLabel() {
+      if (!place) return "Locating…";
+      if (place.source === "default") return place.label;
+      const near = view && view.res.nearest_station ? shortName(view.res.nearest_station) : null;
+      return near ? `Near ${near}` : (place.source === "gps" ? "Your location" : "Chosen place");
+    }
+    function renderHeader() {
+      const upd = fs ? clock(ms(fs.now)) : "—";
+      const lab = placeLabel();
+      document.getElementById("hd-sub").innerHTML =
+        `<span class="t-long">${lab} · updated ${upd}</span><span class="t-short">${lab} · ${upd}</span>`;
+      const r = view && view.res;
+      const t = r && r.temp_now;
+      document.getElementById("temp-now").innerHTML = t == null ? "—" : `${t.toFixed(1)}°<span class="t-long">C</span>`;
+      const chip = document.getElementById("chip");
+      let text = "QUIET", col = C.muted;
+      if (r) {
+        if (r.state === "outside") { text = "OUTSIDE AREA"; }
+        else if (r.state === "arrived") { text = "COOL CHANGE ARRIVED"; col = C.blue; }
+        else if (r.wind && r.wind.arrived_min != null && r.state !== "quiet") { text = "WIND CHANGED"; col = C.wind; }
+        else if (view.fs.engine && view.fs.engine.hot_day) { text = "HOT NORTHERLY"; col = C.red; }
+      }
+      chip.textContent = text; chip.style.color = col; chip.style.borderColor = col;
+    }
+
+    /* ================================================================
+       NOTICES: stale data, outside the area, location not shared, tracking
+       ================================================================ */
+    function renderNotice() {
+      const el = document.getElementById("notice");
+      const msgs = [];
+      if (fs && fs.mode !== "historic" && replayIndex === null) {
+        const age = (Date.now() - Date.parse(fs.now)) / 60000;
+        if (age > STALE_MIN) {
+          const ago = age < 120 ? `${Math.round(age)} min` : age < 2880 ? `${Math.round(age / 60)} h` : `${Math.round(age / 1440)} days`;
+          msgs.push(`Data last updated ${clock(Date.parse(fs.now))} (${ago} ago). The forecasting computer may be off.`);
+        }
+      }
+      if (view && view.res.state === "outside") msgs.push("Forecasts cover Victoria only. Tap the map in Victoria to choose a place.");
+      else if (place && place.source === "default") msgs.push("Showing Melbourne CBD. Allow location, or tap the map to choose a place.");
+      el.textContent = msgs.join(" ");
+      el.style.display = msgs.length ? "block" : "none";
+    }
+
+    /* ================================================================
+       ARRIVAL GRAPH (spec §4)
+       ================================================================ */
+    function renderGraph() {
+      const card = document.getElementById("graph-card");
+      const r = view && view.res;
+      if (!r || ["quiet", "outside"].includes(r.state) || !r.window) { card.hidden = true; return; }
+      card.hidden = false;
+
+      const phone = isPhone();
+      const H = phone ? 104 : 120;
+      const bins = r.window.bins, binMin = r.window.bin_minutes;
+      const start = at(r.window.start_min);
+      const arrived = r.state === "arrived";
+
+      // Which chances to draw. "Arrived" shows the last forecast before arrival, faded.
+      let windP, coolP, kind = r.kind, later, faded = false;
+      if (arrived) {
+        const p = r.previous;
+        windP = p ? p.wind_probs : null; coolP = p ? p.cool_probs : null;
+        later = !!(p && p.later); faded = true; if (p) kind = p.kind;
+      } else {
+        windP = r.wind.probs; coolP = r.cool.probs; later = r.window.later;
+      }
+      const single = kind === "single";
+      const cols = bins + (later ? 1 : 0);
+      const span = bins * binMin * 60000;
+      const pctAt = t => ((t - start) / span) * (bins / cols) * 100;
+
+      document.getElementById("g-title").textContent = arrived ? "How it played out" : "Most likely arrival";
+      const item = (sw, label) => `<span class="item">${sw}${label}</span>`;
+      const sq = c => `<span class="sw" style="background:${c}"></span>`;
+      let legend;
+      if (single) legend = item(`<span class="sw" style="background:${C.blue};border-top:3px solid ${C.wind};box-sizing:border-box"></span>`, "Wind and cooler air together");
+      else if (kind === "wind_only") legend = item(sq(C.wind), "Wind change") + item(sq(C.blue), "Little cooling expected");
+      else legend = item(sq(C.wind), "Wind change") + item(sq(C.blue), "Cooler air");
+      document.getElementById("g-legend").innerHTML = legend;
+
+      const maxP = Math.max(1, ...(windP || [0]), ...(coolP || [0]));
+      const argmax = a => (a ? a.indexOf(Math.max(...a)) : -1);
+      const windTop = argmax(windP), coolTop = argmax(coolP);
+      const range = i => {
+        if (i >= bins) return `after ${clock(start + span)}`;
+        const a = start + i * binMin * 60000;
+        return `${clock(a, false)} to ${clock(a + binMin * 60000)}`;
+      };
+      const bar = (p, i, which) => {
+        const top = which === "wind" ? i === windTop : i === coolTop;
+        const bright = which === "wind" ? C.wind : C.blue, dark = which === "wind" ? C.windDark : C.blueDark;
+        const h = Math.max(2, Math.round((p / maxP) * (H - 20)));
+        const cap = single ? `border-top:3px solid ${C.wind};box-sizing:border-box;` : "";
+        const showPct = !(phone && p < 10);
+        const name = single ? "Wind and cooler air" : which === "wind" ? "Wind change" : "Cooler air";
+        return `<div class="bar">
+            ${showPct ? `<span class="pct" aria-hidden="true" style="color:${bright}">${p}%</span>` : ""}
+            <span class="fill" style="height:${h}px;background:${top ? bright : dark};${cap}"></span>
+            <span class="sr">${name}, ${range(i)}, ${p}% chance</span>
+          </div>`;
+      };
+      let html = `<div class="cols" style="grid-template-columns:repeat(${cols},minmax(0,1fr))">`;
+      for (let i = 0; i < cols; i++) {
+        const w = windP ? windP[i] || 0 : 0, c = coolP ? coolP[i] || 0 : 0;
+        html += `<div class="col" style="height:${H}px;opacity:${faded ? 0.35 : 1}">`;
+        if (w > 0) html += bar(w, i, "wind");
+        if (c > 0) html += bar(c, i, "cool");
+        html += `</div>`;
+      }
+      html += `</div>`;
+
+      const now = view.nowMs, nowPct = pctAt(now);
+      if (nowPct >= 0 && nowPct <= 100 * bins / cols) {
+        html += `<div class="ov" style="top:0;height:${H}px;left:0;width:${nowPct.toFixed(3)}%;background:rgba(255,255,255,0.04)"></div>
+          <div class="ov" style="top:0;height:${H}px;left:${nowPct.toFixed(3)}%;border-left:2px dashed ${C.text};opacity:0.75"></div>
+          <span class="ov tag" style="top:0;left:${nowPct.toFixed(3)}%;margin-left:5px;color:${C.text}">${view.stale ? "As at " + clock(now, false) : phone ? "Now" : "Now " + clock(now, false)}</span>`;
+      }
+      const wAt = at(r.wind && r.wind.arrived_min);
+      if (wAt && !single) {
+        const p = pctAt(wAt);
+        if (p >= 0 && p <= 100) {
+          html += `<span class="ov" style="top:${H - 9}px;left:${p.toFixed(3)}%;width:16px;height:16px;margin-left:-8px;background:${C.wind};transform:rotate(45deg);border-radius:3px"></span>
+            <span class="ov" style="top:${H - 30}px;left:${p.toFixed(3)}%;transform:translateX(${p < 8 ? "-8px" : p > 92 ? "-100%" : "-50%"});font-family:var(--mono);font-size:11px;font-weight:700;color:${C.wind};white-space:nowrap">Wind ${clock(wAt, false)}</span>`;
+        }
+      }
+      const cAt = at(r.cool && r.cool.arrived_min);
+      if (arrived && cAt) {
+        const p = Math.min(Math.max(pctAt(cAt), 0), 100);
+        html += `<div class="ov" style="top:0;height:${H}px;left:${p.toFixed(3)}%;border-left:3px solid ${C.blue}"></div>
+          <span class="ov" style="top:14px;left:${p.toFixed(3)}%;${p > 75 ? "transform:translateX(-100%);margin-left:-6px;" : "margin-left:6px;"}font-family:var(--mono);font-size:12px;font-weight:700;color:${C.blue};white-space:nowrap">Cooled ${clock(cAt, false)}</span>`;
+      }
+      document.getElementById("g-plot").innerHTML = html;
+
+      let ax = "";
+      for (let i = 0; i <= bins; i++) {
+        const t = start + i * binMin * 60000, left = (i / cols) * 100;
+        const half = minuteOf(t) % 30 === 0;
+        ax += `<span class="tick" style="left:${left.toFixed(3)}%"></span>`;
+        if (phone && !half) continue;
+        if (phone && later && i === bins) continue;
+        const tx = i === 0 ? "0" : (i === cols ? "-100%" : "-50%");
+        ax += `<span class="lab" style="left:${left.toFixed(3)}%;transform:translateX(${tx});font-weight:${half ? 600 : 400};color:${half ? C.muted : C.dim}">${clock(t, false)}</span>`;
+      }
+      if (later) ax += `<span class="lab" style="left:${((bins + 0.5) / cols * 100).toFixed(3)}%;transform:translateX(-50%);color:${C.dim}">later</span>`;
+      document.getElementById("g-axis").innerHTML = ax;
+    }
+
+    /* ================================================================
+       MAP (spec §5)
+       ================================================================ */
+    function initMap() {
+      map = L.map("map", { zoomControl: !isPhone(), attributionControl: true, zoomSnap: 0.25 });
+      // OpenStreetMap tiles (free, no key), darkened with a CSS filter on the tile pane.
+      L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+        attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+        maxZoom: 18,
+      }).addTo(map);
+      map.setView([-37.9, 144.3], 8);
+      map.createPane("behindPane").style.zIndex = 380;
+      map.createPane("bandPane").style.zIndex = 390;
+      bandRenderer = L.svg({ pane: "bandPane", padding: 0.5 });
+      bandRenderer.on("update", updateBandGradient);
+      map.on("zoomend moveend viewreset", updateBandGradient);
+      // Tap the map to choose a place (kept in this browser only).
+      map.on("click", e => setPlace({ lat: e.latlng.lat, lon: e.latlng.lng, source: "picked" }, true));
+      const resize = () => { map.invalidateSize(); if (view) { renderGraph(); renderStrip(); } };
+      window.addEventListener("resize", resize);
+      window.addEventListener("orientationchange", () => setTimeout(resize, 200));
+      renderKey();
+    }
+
+    function renderKey(single = false) {
+      const it = (sw, l) => `<span class="item">${sw}${l}</span>`;
+      document.getElementById("map-key").innerHTML =
+        (single ? "" : it(`<span class="k-dash" style="border-color:${C.windMap}"></span>`, "Wind change")) +
+        it(`<span class="k-dash" style="border-color:${C.blue}"></span>`, "Cold front") +
+        it(`<span class="k-dot" style="background:${C.blue}"></span>`, "Cooled") +
+        it(`<span class="k-dot" style="background:${C.wind}"></span>`, "Wind changed") +
+        it(`<span class="k-dot" style="background:${C.red}"></span>`, "Still hot");
+    }
+
+    function dest(lat, lon, bearingDeg, km) {
+      const b = bearingDeg * Math.PI / 180;
+      return [lat + (km * Math.cos(b)) / 110.57, lon + (km * Math.sin(b)) / (111.32 * Math.cos(lat * Math.PI / 180))];
+    }
+    function foot(p, a, b) {
+      const k = Math.cos(p[0] * Math.PI / 180);
+      const ax = a[1] * k, ay = a[0], bx = b[1] * k, by = b[0], px = p[1] * k, py = p[0];
+      const dx = bx - ax, dy = by - ay;
+      const t = ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy || 1);
+      return [ay + t * dy, (ax + t * dx) / k];
+    }
+
+    let bandGrad = null;
+    function updateBandGradient() {
+      if (!bandGrad || !bandRenderer || !bandRenderer._container) return;
+      const g = bandRenderer._container.querySelector("#cc-band");
+      if (!g) return;
+      const pa = map.latLngToLayerPoint(bandGrad.a), pb = map.latLngToLayerPoint(bandGrad.b);
+      g.setAttribute("x1", pa.x); g.setAttribute("y1", pa.y);
+      g.setAttribute("x2", pb.x); g.setAttribute("y2", pb.y);
+    }
+    function ensureGradientDefs() {
+      const svg = bandRenderer._container;
+      if (!svg || svg.querySelector("#cc-band")) return;
+      const NS = "http://www.w3.org/2000/svg";
+      const defs = document.createElementNS(NS, "defs");
+      const lg = document.createElementNS(NS, "linearGradient");
+      lg.setAttribute("id", "cc-band");
+      lg.setAttribute("gradientUnits", "userSpaceOnUse");
+      // Blue 30 % at the front → pale blue-grey 16 % → light yellow 10 % at the wind change.
+      [["0", "#4ea1ff", "0.30"], ["0.55", "#9fc7d8", "0.16"], ["1", "#fde68a", "0.10"]].forEach(([o, c, a]) => {
+        const st = document.createElementNS(NS, "stop");
+        st.setAttribute("offset", o); st.setAttribute("stop-color", c); st.setAttribute("stop-opacity", a);
+        lg.appendChild(st);
+      });
+      defs.appendChild(lg);
+      svg.insertBefore(defs, svg.firstChild);
+    }
+
+    function clearFronts() {
+      ["behind", "band", "coldLine", "windLine"].forEach(k => {
+        if (layers[k]) { map.removeLayer(layers[k]); layers[k] = null; }
+      });
+      bandGrad = null;
+    }
+
+    function renderFronts(f) {
+      clearFronts();
+      const lines = (f && f.kind !== "none" && f.lines) || {};
+      const cold = lines.cold_front, wind = lines.wind_change;
+      const bearing = f && f.front ? f.front.bearing_deg : 70;
+      if (cold) {
+        const [a, b] = cold, back = (bearing + 180) % 360;
+        layers.behind = L.polygon([a, b, dest(b[0], b[1], back, 900), dest(a[0], a[1], back, 900)],
+          { pane: "behindPane", stroke: false, fillColor: C.blue, fillOpacity: 0.30, interactive: false }).addTo(map);
+        if (wind) {
+          const [c, d] = wind;
+          layers.band = L.polygon([a, b, d, c],
+            { renderer: bandRenderer, stroke: false, fillColor: "url(#cc-band)", fillOpacity: 1, interactive: false }).addTo(map);
+          ensureGradientDefs();
+          const u = [place.lat, place.lon];
+          bandGrad = { a: foot(u, a, b), b: foot(u, c, d) };
+          updateBandGradient();
+        }
+        layers.coldLine = L.polyline(cold, { color: C.blue, weight: 3.5, dashArray: "12 7", interactive: false }).addTo(map);
+      }
+      if (wind) layers.windLine = L.polyline(wind, { color: C.windMap, weight: 3, opacity: 0.9, dashArray: "12 7", interactive: false }).addTo(map);
+      renderKey(!!cold && !wind);
+    }
+
+    function stationIcon(state, severity) {
+      if (state === "inactive") {
+        return L.divIcon({ className: "div-icon", iconSize: [8, 8], iconAnchor: [4, 4],
+          html: `<svg width="8" height="8"><circle cx="4" cy="4" r="3" fill="#5b6b7e"/></svg>` });
+      }
+      const r = 6 * (state === "cooled" ? (SEVERITY_SCALE[severity] || 1) : 1);
+      const s = Math.ceil(r * 2 + 4);
+      return L.divIcon({ className: "div-icon", iconSize: [s, s], iconAnchor: [s / 2, s / 2],
+        html: `<svg width="${s}" height="${s}"><circle cx="${s / 2}" cy="${s / 2}" r="${r}" fill="${STATE_COLOUR[state]}" stroke="${C.bg}" stroke-width="2"/></svg>` });
+    }
+
+    function popupFor(s) {
+      const t = v => (v == null ? "—" : v);
+      const lines = [`<strong>${s.name}</strong>`,
+        `<span style="color:${STATE_COLOUR[s.state] || C.muted}">${{ cooled: "Cooled", wind: "Wind changed, still warm", hot: "Still hot", sea_breeze: "Sea breeze", inactive: "No data / inactive" }[s.state] || s.state}</span>`];
+      if (s.wind_dir !== undefined) lines.push(`Wind ${t(s.wind_dir)} ${s.wind_spd != null ? s.wind_spd + " km/h" : ""}${s.gust ? ", gust " + s.gust : ""}`);
+      lines.push(`Temp ${s.temp != null ? s.temp + "°C" : "—"}`);
+      if (s.wind_at) lines.push(`Wind change ${clock(ms(s.wind_at))}`);
+      if (s.cool_at) lines.push(`Cooler air ${clock(ms(s.cool_at))}${s.drop_c != null ? `, −${s.drop_c}°` : ""}`);
+      return lines.join("<br>");
+    }
+
+    function renderStations(list, pathNames) {
+      const seen = new Set();
+      list.forEach(s => {
+        if (s.lat == null || s.lon == null) return;
+        seen.add(s.id);
+        const icon = stationIcon(s.state, s.severity);
+        let m = stationMarkers[s.id];
+        if (!m) { m = stationMarkers[s.id] = L.marker([s.lat, s.lon], { icon, keyboard: false }).bindPopup("").addTo(map); }
+        else m.setIcon(icon);
+        m.getPopup().setContent(popupFor(s));
+        m.unbindTooltip();
+        if (pathNames && pathNames.has(s.name)) {
+          m.bindTooltip(shortName(s.name), { permanent: true, direction: "right", offset: [6, 0], className: "stn-label" });
+        }
+      });
+      Object.keys(stationMarkers).forEach(id => {
+        if (!seen.has(id)) { map.removeLayer(stationMarkers[id]); delete stationMarkers[id]; }
+      });
+    }
+    const shortName = n => n.replace(/ (Airport|RAAF|Racecourse)$/, "").replace(/^Melbourne Olympic Park$/, "Olympic Park");
+
+    function renderUser() {
+      if (!place) return;
+      const ll = [place.lat, place.lon];
+      const label = place.source === "default" ? DEFAULT_PLACE.label : "You";
+      if (!layers.user) {
+        layers.user = L.marker(ll, {
+          zIndexOffset: 1000, keyboard: false, interactive: false,
+          icon: L.divIcon({ className: "div-icon", iconSize: [26, 32], iconAnchor: [13, 30],
+            html: `<svg width="26" height="32" viewBox="0 0 26 32"><path d="M13,30 c-9,-12 -11,-17 -11,-22 a11,11 0 0 1 22,0 c0,5 -2,10 -11,22 z" fill="${C.green}" stroke="${C.bg}" stroke-width="2"/><circle cx="13" cy="9" r="3.2" fill="${C.bg}"/></svg>` }),
+        }).bindTooltip(label, { permanent: true, direction: "right", offset: [10, -16], className: "stn-label" }).addTo(map);
+      } else {
+        layers.user.setLatLng(ll);
+        layers.user.setTooltipContent(label);
+      }
+    }
+
+    function fitMap() {
+      // Fit so "You" and both lines are in view (spec §5). Refit only when
+      // the place or the situation changes, so refreshes don't undo panning.
+      const f = curFs();
+      const key = `${place.lat.toFixed(3)},${place.lon.toFixed(3)}|${f ? f.kind : "none"}|${Object.keys((f && f.lines) || {}).join(",")}`;
+      if (key === lastFitKey) return;
+      lastFitKey = key;
+      const u = [place.lat, place.lon];
+      const pts = [u];
+      if (f && f.kind !== "none") Object.values(f.lines || {}).forEach(l => pts.push(foot(u, l[0], l[1])));
+      if (pts.length === 1) (f ? f.stations : []).forEach(s => {
+        if (Math.abs(s.lat - u[0]) < 1 && Math.abs(s.lon - u[1]) < 1.3) pts.push([s.lat, s.lon]);
+      });
+      const b = L.latLngBounds(pts);
+      b.extend(dest(u[0], u[1], 270, 60)); b.extend(dest(u[0], u[1], 90, 40));
+      b.extend(dest(u[0], u[1], 0, 35)); b.extend(dest(u[0], u[1], 180, 35));
+      map.fitBounds(b, { padding: isPhone() ? [24, 24] : [40, 40], paddingBottomRight: [0, isPhone() ? 40 : 30], maxZoom: 10 });
+    }
+
+    function renderMap() {
+      const f = curFs();
+      if (!f) return;
+      const pathNames = new Set(((view && view.res.path) || []).map(r => r.name));
+      renderFronts(f);
+      renderStations(f.stations || [], pathNames);
+      renderUser();
+      fitMap();
+    }
+
+    /* ================================================================
+       BELOW THE FOLD — Forecast detail (spec §6.1)
+       ================================================================ */
+    function cumulativeAt(probs, startMs, binMin, t) {
+      let sum = 0;
+      probs.forEach((p, i) => { if (startMs + (i + 1) * binMin * 60000 <= t + 1) sum += p; });
+      return sum;
+    }
+
+    function renderDetail() {
+      const el = document.getElementById("detail-rows"), note = document.getElementById("detail-note");
+      const r = view && view.res, f = view && view.fs;
+      const rows = [];
+      const row = (k, v, col) => rows.push(`<div class="d-row"><span class="k">${k}</span><span class="v" style="color:${col || C.text}">${v}</span></div>`);
+      if (!r || r.state === "outside") { el.innerHTML = `<div class="d-row"><span class="k">No forecast for this place: the station network covers Victoria.</span></div>`; note.textContent = ""; return; }
+      if (r.state === "quiet") { el.innerHTML = `<div class="d-row"><span class="k">No cool change is on the way here right now.</span></div>`; note.textContent = ""; return; }
+      const start = at(r.window.start_min), binMin = r.window.bin_minutes, bins = r.window.bins;
+      const wc = r.wind, ca = r.cool;
+
+      if (wc.arrived_min != null) row("Wind change arrived", clock(at(wc.arrived_min)), C.wind);
+      else if (r.kind === "single") row("Wind change", "with the cooler air", C.wind);
+      else if (wc.probs) {
+        const p = wc.probs.slice(0, bins), top = p.indexOf(Math.max(...p));
+        const by = start + (top + 1) * binMin * 60000;
+        row(`Wind change by ${clock(by)}`, `${cumulativeAt(p, start, binMin, by)}%`, C.wind);
+      }
+
+      if (ca.arrived_min != null) row("Cooler air arrived", clock(at(ca.arrived_min)), C.blue);
+      else if (ca.probs) {
+        const p = ca.probs.slice(0, bins), marks = [];
+        for (let i = 0; i <= bins; i++) {
+          const t = start + i * binMin * 60000;
+          if (minuteOf(t) % 30 === 0) marks.push({ t, c: cumulativeAt(p, start, binMin, t) });
+        }
+        let lo = marks.findIndex(m => m.c >= 5); if (lo < 0) lo = marks.length - 1;
+        let hi = marks.findIndex(m => m.c >= 95); if (hi < 0) hi = marks.length - 1;
+        let pick;
+        if (hi - lo >= 2) pick = [lo, Math.round((lo + hi) / 2), hi];
+        else { const s0 = Math.max(0, Math.min(lo, marks.length - 3)); pick = [s0, s0 + 1, s0 + 2]; }
+        [...new Set(pick)].filter(i => marks[i]).forEach(i => row(`Cooler air by ${clock(marks[i].t)}`, `${marks[i].c}%`, C.blue));
+        if (r.window.later && ca.probs[bins]) row(`Cooler air after ${clock(start + bins * binMin * 60000)}`, `${ca.probs[bins]}%`, C.blue);
+      } else if (r.kind === "wind_only") row("Cooler air", "little cooling expected", C.blue);
+
+      if (r.kind === "single") row("Gap between the two", "arrive together");
+      else if (f.gap && f.gap.minutes != null && r.kind !== "wind_only") row("Gap between the two", `about ${f.gap.minutes} min`);
+      if (r.expected_drop) row("Expected drop", `${r.expected_drop[0]} to ${r.expected_drop[1]}°`);
+      if (f.front) row("Front speed", `${Math.round(f.front.speed_kmh)} km/h, ${f.front_trend}`);
+      el.innerHTML = rows.join("");
+
+      let txt = "";
+      if (r.confidence) txt += `Confidence: ${r.confidence}. ${f.confidence_reason || ""}. `;
+      if (r.expected_drop) txt += "Expected drop is the range seen at stations that have already cooled. ";
+      if (f.tracking === "degraded" && r.state !== "arrived") txt += "The change has passed Melbourne; tracking it further east is less reliable for now.";
+      note.textContent = txt.trim();
+    }
+
+    /* ================================================================
+       BELOW THE FOLD — The change's path to you (spec §6.2)
+       ================================================================ */
+    function renderPath() {
+      const r = view && view.res;
+      const lead = document.getElementById("path-lead"), box = document.getElementById("path-rows");
+      if (!r || !r.path || r.path.length <= 1 || ["quiet", "outside"].includes(r.state)) {
+        lead.textContent = "No change is moving towards this place, so there is no path to show.";
+        box.innerHTML = "";
+        return;
+      }
+      lead.textContent = `Stations on the way here, furthest first. ${r.path_summary || ""}`;
+      const tcell = (atMin, etaMin, col, paleCol) => {
+        if (atMin != null) return `<span class="p-t" style="color:${col}">${clock(at(atMin))}</span>`;
+        if (etaMin != null) return `<span class="p-t" style="color:${paleCol}">~${clock(at(etaMin))}</span>`;
+        return `<span class="p-t" style="color:${C.dim}">–</span>`;
+      };
+      box.innerHTML = r.path.map(p => {
+        const you = p.name === "You";
+        const w = p.wind_at_min != null ? p.wind_at_min : p.wind_eta_min;
+        const c = p.cool_at_min != null ? p.cool_at_min : p.cool_eta_min;
+        let gap = `<span class="p-t" style="color:${C.dim}">–</span>`;
+        if (w != null && c != null && c >= w) {
+          const g = Math.round(c - w);
+          const solid = p.wind_at_min != null && p.cool_at_min != null;
+          const bg = solid ? C.muted : `repeating-linear-gradient(90deg, ${C.bluePale} 0 5px, transparent 5px 9px)`;
+          gap = `<span class="p-gap"><span class="b" style="width:${Math.max(2, Math.min(100, g))}%;background:${bg}"></span><span class="n">${g}m</span></span>`;
+        }
+        const drop = p.drop_c != null ? `−${p.drop_c.toFixed(1)}°` : "–";
+        return `<div class="p-grid p-row${you ? " you" : ""}">
+            <span class="p-name">${you ? "You" : shortName(p.name)}</span>
+            <span class="p-t c-away" style="color:${C.muted}">${p.km_away} km</span>
+            ${tcell(p.wind_at_min, p.wind_eta_min, C.wind, C.wind)}
+            ${p.wind_only && !you ? `<span class="p-t" style="color:${C.dim}">no temp</span>` : tcell(p.cool_at_min, p.cool_eta_min, C.blue, C.bluePale)}
+            <span class="p-t c-drop">${drop}</span>
+            ${gap}
+          </div>`;
+      }).join("");
+    }
+
+    /* ================================================================
+       RAW STATION DATA (debug)
+       ================================================================ */
+    function renderRaw() {
+      if (!fs) return;
+      const e = fs.engine || {};
+      const fmtObs = full => (full && full.length >= 12)
+        ? (() => { const h = +full.slice(8, 10), m = full.slice(10, 12); return `${h % 12 || 12}:${m}${h < 12 ? "am" : "pm"}`; })() : "—";
+      document.getElementById("raw-meta").innerHTML =
+        `Engine: ${e.status || "—"} · front ${e.speed_kmh ?? "—"} km/h (${e.speed_confidence ?? "—"}, ${e.speed_trend ?? "—"})` +
+        `${e.stalling ? " · stalling" : ""} · kind ${fs.kind} · tracking ${fs.tracking}` +
+        `<br>Wind lead ${fs.wind_lead_km} km · gap ${fs.gap ? fs.gap.minutes : "—"} min · generated ${fs.now}`;
+      document.getElementById("raw-rows").innerHTML = (fs.stations || []).map(s => `
+        <tr><td>${s.name}</td><td>${s.zone ?? "—"}</td><td>${s.status || s.state}${s.severity ? " · " + s.severity : ""}</td>
+        <td>${s.wind_dir || "—"} ${s.wind_spd ?? ""}</td><td>${s.gust ?? "—"}</td><td>${s.temp ?? "—"}</td>
+        <td>${s.delta_T ?? "—"}</td><td>${s.shift_time || "—"}</td><td>${fmtObs(s.obs_time)}</td></tr>`).join("");
+    }
+
+    /* ---- Time slider (spec §5.1) ----
+       Positions 0 … history.length-1 are past front states; the last
+       position (history.length) is live. Arrow keys move one step. */
+    function renderStrip() {
+      const sl = document.getElementById("timeline-slider"), pill = document.getElementById("live-pill");
+      sl.max = history.length;
+      sl.disabled = history.length === 0;
+      sl.value = replayIndex === null ? history.length : replayIndex;
+      document.getElementById("slider-start").textContent = history.length ? clock(ms(history[0].now)) : "—";
+      const live = replayIndex === null;
+      pill.textContent = live ? "LIVE" : "Back to live";
+      pill.classList.toggle("replay", !live);
+      pill.setAttribute("aria-label", live ? "Live" : "Back to live");
+      const now = view ? view.nowMs : Date.now();
+      document.getElementById("slider-now").textContent = live
+        ? (view && view.stale ? `As at ${clock(now, false)}` : isPhone() ? clock(now) : `Now ${clock(now, false)}`)
+        : clock(ms(history[replayIndex].now));
+    }
+
+    function renderAll() {
+      compute();
+      renderHeader();
+      renderNotice();
+      renderGraph();
+      map.invalidateSize();
+      renderMap();
+      renderDetail();
+      renderPath();
+      renderStrip();
+    }
+
+    function initSlider() {
+      const sl = document.getElementById("timeline-slider");
+      sl.addEventListener("input", () => {
+        const i = parseInt(sl.value, 10);
+        replayIndex = i >= history.length ? null : i;
+        renderAll();
+      });
+      document.getElementById("live-pill").addEventListener("click", () => {
+        if (replayIndex === null) return;
+        replayIndex = null;
+        renderAll();
+      });
+    }
+
+    /* ================================================================
+       LOCATION
+       Order: a place picked on the map earlier (this browser only) →
+       the browser's location → Melbourne CBD. The location never leaves
+       the browser: the page only downloads the shared front data.
+       ================================================================ */
+    function setPlace(p, remember = false) {
+      place = { lat: p.lat, lon: p.lon, label: p.label || null, source: p.source };
+      if (remember) {
+        try { localStorage.setItem(PLACE_KEY, JSON.stringify({ lat: p.lat, lon: p.lon })); } catch (e) { /* private mode */ }
+      }
+      if (fs) renderAll();
+    }
+
+    function useMyLocation(force = false) {
+      if (!navigator.geolocation) { if (!place) setPlace(DEFAULT_PLACE); return; }
+      document.getElementById("loc-btn").textContent = "Locating…";
+      navigator.geolocation.getCurrentPosition(
+        pos => {
+          if (force) { try { localStorage.removeItem(PLACE_KEY); } catch (e) { /* ignore */ } }
+          document.getElementById("loc-btn").textContent = "Use my location";
+          setPlace({ lat: pos.coords.latitude, lon: pos.coords.longitude, source: "gps" });
+        },
+        () => {
+          document.getElementById("loc-btn").textContent = "Use my location";
+          if (!place) setPlace(DEFAULT_PLACE);
+        },
+        { enableHighAccuracy: false, timeout: 10000, maximumAge: 10 * 60 * 1000 });
+    }
+
+    function initPlace() {
+      let saved = null;
+      try { saved = JSON.parse(localStorage.getItem(PLACE_KEY) || "null"); } catch (e) { saved = null; }
+      if (saved && typeof saved.lat === "number") { setPlace({ lat: saved.lat, lon: saved.lon, source: "picked" }); return; }
+      setPlace(DEFAULT_PLACE);      // shown straight away, replaced if location is allowed
+      useMyLocation();
+    }
+
+    /* ================================================================
+       DATA LOADING
+       ================================================================ */
+    async function getJSON(path) {
+      const r = await fetch(`${path}${path.includes("?") ? "&" : "?"}t=${Date.now()}`);
+      if (!r.ok) throw new Error(`${path}: HTTP ${r.status}`);
+      return r.json();
+    }
+
+    async function refresh() {
+      try {
+        const [f, h] = await Promise.all([getJSON(DATA), getJSON(HISTORY_FILE).catch(() => [])]);
+        // While replaying, keep showing the same moment after new data arrives.
+        const replayAt = replayIndex !== null && history[replayIndex] ? history[replayIndex].now : null;
+        fs = f; history = Array.isArray(h) ? h : [];
+        if (replayAt) { const k = history.findIndex(x => x.now === replayAt); replayIndex = k >= 0 ? k : null; }
+        document.getElementById("map-error").style.display = "none";
+      } catch (e) {
+        console.error(e);
+        document.getElementById("map-error").style.display = "flex";
+        return;
+      }
+      renderRaw();
+      renderAll();
+    }
+
+    document.addEventListener("DOMContentLoaded", async () => {
+      initMap();
+      initSlider();
+      document.getElementById("loc-btn").addEventListener("click", () => useMyLocation(true));
+      initPlace();
+      await refresh();
+      setInterval(refresh, REFRESH_MS);
+      // Move the "Now" line every minute between data refreshes (live only).
+      setInterval(() => { if (fs && replayIndex === null) { compute(); renderHeader(); renderNotice(); renderGraph(); renderStrip(); } }, 60000);
+    });
+  </script>
 </body>
 </html>
