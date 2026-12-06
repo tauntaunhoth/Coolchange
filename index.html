@@ -199,6 +199,22 @@
       .p-name { font-size: 13px; }
     }
 
+    /* ---- Password screen (published site with encrypted data) ---- */
+    #lock { position: fixed; inset: 0; z-index: 2000; display: none; align-items: center; justify-content: center;
+            background: var(--bg); padding: 20px; }
+    #lock form { width: min(340px, 100%); display: flex; flex-direction: column; gap: 12px; padding: 24px;
+                 background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
+    #lock .t { font-family: var(--mono); font-size: 13px; letter-spacing: 3px; color: var(--muted); }
+    #lock label { font-size: 13px; color: var(--muted); }
+    #lock input[type=password] { font: 15px var(--sans); color: var(--text); background: var(--inset);
+                 border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+    #lock input[type=password]:focus { outline: 2px solid var(--blue); outline-offset: 1px; }
+    #lock .row { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
+    #lock button { font: 600 14px var(--sans); color: var(--bg); background: var(--blue); border: 0;
+                   border-radius: 8px; padding: 10px; cursor: pointer; }
+    #lock button:disabled { opacity: 0.6; cursor: wait; }
+    #lock-err { min-height: 16px; font-size: 12px; color: var(--red); }
+
     /* ---- Raw station data (debug) ---- */
     details.card { padding: 14px 18px; }
     details summary { cursor: pointer; font-size: 13px; color: var(--muted); }
@@ -212,6 +228,19 @@
 </head>
 
 <body>
+  <!-- Password screen: shown only when the data is encrypted (the published
+       site). Local runs read plain data and never see it. -->
+  <div id="lock" role="dialog" aria-modal="true" aria-labelledby="lock-title">
+    <form id="lock-form" autocomplete="on">
+      <span class="t" id="lock-title">COOL CHANGE DETECTOR</span>
+      <label for="lock-pw">Password</label>
+      <input type="text" name="username" value="coolchange" autocomplete="username" hidden />
+      <input type="password" id="lock-pw" autocomplete="current-password" required />
+      <span class="row"><input type="checkbox" id="lock-remember" checked /><label for="lock-remember">Remember on this device</label></span>
+      <span id="lock-err" role="alert"></span>
+      <button type="submit" id="lock-btn">Unlock</button>
+    </form>
+  </div>
   <!-- ===================== ABOVE THE FOLD ===================== -->
   <div id="fold">
     <header class="card">
@@ -277,6 +306,7 @@
 
     <details class="card" id="raw">
       <summary>Show raw station data</summary>
+      <button type="button" id="forget-pw" style="display:none;margin-top:10px;font:500 12px var(--sans);color:var(--text);background:var(--inset);border:1px solid var(--line);border-radius:999px;padding:4px 12px;cursor:pointer">Forget saved password on this device</button>
       <div class="raw-meta" id="raw-meta"></div>
       <div class="raw-scroll">
         <table class="raw">
@@ -288,6 +318,7 @@
   </div>
 
   <script src="js/forecast_point.js"></script>
+  <script src="js/site_crypto.js"></script>
   <script>
     /* ================================================================
        CONFIG
@@ -923,9 +954,63 @@
       return r.json();
     }
 
+    /* ---- Password (published site only) ----
+       The published data files are encrypted with the site password
+       (site_crypto.py). The derived key — never the password — is kept in
+       localStorage ("remember") or sessionStorage, so a viewer is asked once. */
+    const KEY_STORE = "coolchange.key";
+    let siteKeys = null;
+    function storedKeys(salt) {
+      for (const st of [sessionStorage, localStorage]) {
+        try {
+          const v = st.getItem(KEY_STORE);
+          if (v) { const k = SiteCrypto.importKeys(v); if (k.salt === salt) return k; }
+        } catch (e) { /* storage blocked or bad value */ }
+      }
+      return null;
+    }
+    function askPassword(env) {
+      // Resolves with working keys once the viewer enters the right password.
+      return new Promise(resolve => {
+        const lock = document.getElementById("lock"), form = document.getElementById("lock-form");
+        const pw = document.getElementById("lock-pw"), err = document.getElementById("lock-err"), btn = document.getElementById("lock-btn");
+        lock.style.display = "flex";
+        document.body.style.overflow = "hidden";      // nothing scrolls behind the lock
+        pw.focus();
+        form.onsubmit = async ev => {
+          ev.preventDefault();
+          btn.disabled = true; err.textContent = "";
+          try {
+            const k = await SiteCrypto.deriveKeys(pw.value, env.salt, env.iter);
+            await SiteCrypto.decrypt(env, k);           // throws if the password is wrong
+            const keep = document.getElementById("lock-remember").checked;
+            try { (keep ? localStorage : sessionStorage).setItem(KEY_STORE, SiteCrypto.exportKeys(k)); } catch (e) { /* ignore */ }
+            lock.style.display = "none"; pw.value = "";
+            document.body.style.overflow = "";
+            resolve(k);
+          } catch (e) {
+            err.textContent = "That password didn't work.";
+            pw.select();
+          } finally { btn.disabled = false; }
+        };
+      });
+    }
+    async function unlock(obj) {
+      if (!SiteCrypto.isEncrypted(obj)) return obj;
+      document.getElementById("forget-pw").style.display = "inline-block";
+      if (!siteKeys || siteKeys.salt !== obj.salt) siteKeys = storedKeys(obj.salt);
+      if (siteKeys) {
+        try { return await SiteCrypto.decrypt(obj, siteKeys); } catch (e) { siteKeys = null; }
+      }
+      siteKeys = await askPassword(obj);
+      return SiteCrypto.decrypt(obj, siteKeys);
+    }
+
     async function refresh() {
       try {
-        const [f, h] = await Promise.all([getJSON(DATA), getJSON(HISTORY_FILE).catch(() => [])]);
+        const [fRaw, hRaw] = await Promise.all([getJSON(DATA), getJSON(HISTORY_FILE).catch(() => [])]);
+        const f = await unlock(fRaw);
+        const h = await unlock(hRaw).catch(() => []);
         // While replaying, keep showing the same moment after new data arrives.
         const replayAt = replayIndex !== null && history[replayIndex] ? history[replayIndex].now : null;
         fs = f; history = Array.isArray(h) ? h : [];
@@ -944,6 +1029,10 @@
       initMap();
       initSlider();
       document.getElementById("loc-btn").addEventListener("click", () => useMyLocation(true));
+      document.getElementById("forget-pw").addEventListener("click", () => {
+        try { localStorage.removeItem(KEY_STORE); sessionStorage.removeItem(KEY_STORE); } catch (e) { /* ignore */ }
+        location.reload();
+      });
       initPlace();
       await refresh();
       setInterval(refresh, REFRESH_MS);
